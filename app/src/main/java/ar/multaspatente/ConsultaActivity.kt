@@ -47,6 +47,8 @@ class ConsultaActivity : AppCompatActivity() {
         var captchaMostrado = false
         var texto = ""
         var mensaje = ""
+        var multas: List<Multa> = emptyList()
+        var verWeb = false
         lateinit var pestana: TextView
     }
 
@@ -60,6 +62,10 @@ class ConsultaActivity : AppCompatActivity() {
     private lateinit var estadoCuerpo: TextView
     private lateinit var verMas: TextView
     private lateinit var estadoCaja: LinearLayout
+    private lateinit var scrollEstado: android.widget.ScrollView
+    private lateinit var lista: LinearLayout
+    private lateinit var totalTxt: TextView
+    private lateinit var totalGeneral: TextView
     private lateinit var acciones: LinearLayout
     private lateinit var webs: FrameLayout
     private var expandido = false
@@ -109,13 +115,20 @@ class ConsultaActivity : AppCompatActivity() {
             setOnClickListener { expandido = !expandido; pintar() }
         }
         acciones = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lista = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        totalTxt = texto("", 15f, TX, true)
+        totalGeneral = texto("", 13f, AMBAR, true)
         estadoCaja.agregar(estadoTitulo)
+        estadoCaja.agregar(totalTxt, t = 2)
+        estadoCaja.agregar(lista, t = 8)
         estadoCaja.agregar(estadoCuerpo, t = 4)
         estadoCaja.agregar(verMas)
         estadoCaja.agregar(android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false; addView(acciones)
         }, t = 10)
-        raiz.agregar(estadoCaja, l = 12, t = 10, r = 12)
+        estadoCaja.agregar(totalGeneral, t = 8)
+        scrollEstado = android.widget.ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(estadoCaja, MATCH, WRAP) }
+        raiz.agregar(scrollEstado, l = 12, t = 10, r = 12)
 
         webs = FrameLayout(this).apply { background = fondo(SF, 14, BD); clipToOutline = true; outlineProvider = android.view.ViewOutlineProvider.BACKGROUND }
         raiz.agregar(webs, alto = 0, peso = 1f, l = 12, t = 10, r = 12, b = 12)
@@ -219,16 +232,23 @@ class ConsultaActivity : AppCompatActivity() {
         if (p.sitio.navegaAlEnviar) {
             if (p.cargas <= p.cargasAlEnviar) return // todavía no llegó la página de respuesta
             val recorte = Resumen.recortar(texto, patente)
+            val multas = Multas.parsear(recorte)
             when {
-                o.optBoolean("limpio") -> terminar(p, Fase.LIMPIO, "", recorte)
+                multas.isNotEmpty() -> terminar(p, Fase.MULTAS, "", recorte, multas)
                 form && error.isNotBlank() -> terminar(p, Fase.ERROR, error, "")
-                Resumen.tieneMontos(recorte) -> terminar(p, Fase.MULTAS, "", recorte)
+                o.optBoolean("limpio") || Multas.diceSinMultas(recorte) -> terminar(p, Fase.LIMPIO, "", recorte)
+                Multas.tieneFechaOMonto(recorte) -> terminar(p, Fase.RESULTADO, "", recorte)
+                // Página de respuesta sin formulario, sin fechas ni montos: no hay nada que cobrar.
+                !form && recorte.isNotBlank() -> terminar(p, Fase.LIMPIO, "", recorte)
                 else -> terminar(p, Fase.RESULTADO, "", recorte)
             }
         } else {
             when {
                 o.optBoolean("limpio") -> terminar(p, Fase.LIMPIO, "", texto)
-                o.optBoolean("multas") -> terminar(p, Fase.MULTAS, "", texto)
+                o.optBoolean("multas") -> {
+                    val multas = Multas.parsear(texto)
+                    terminar(p, Fase.MULTAS, "", texto, multas)
+                }
                 error.isNotBlank() -> terminar(p, Fase.ERROR, error, "")
             }
         }
@@ -239,8 +259,10 @@ class ConsultaActivity : AppCompatActivity() {
         pintar()
     }
 
-    private fun terminar(p: Panel, f: Fase, mensaje: String, texto: String) {
+    private fun terminar(p: Panel, f: Fase, mensaje: String, texto: String, multas: List<Multa> = emptyList()) {
         p.fase = f
+        p.multas = multas
+        p.verWeb = false
         p.mensaje = mensaje
         p.texto = texto
         if (f != Fase.ERROR) p.web.evaluateJavascript(p.sitio.scriptVerResultado, null)
@@ -260,7 +282,7 @@ class ConsultaActivity : AppCompatActivity() {
         p.fase = Fase.CARGANDO
         p.desde = SystemClock.elapsedRealtime()
         p.captchaMostrado = false
-        p.texto = ""; p.mensaje = ""
+        p.texto = ""; p.mensaje = ""; p.multas = emptyList(); p.verWeb = false
         p.web.loadUrl(p.sitio.url)
         pintar()
     }
@@ -295,30 +317,72 @@ class ConsultaActivity : AppCompatActivity() {
         }
         val p = paneles[actual]
         val nombre = p.sitio.nombre
+        val conLista = p.fase == Fase.MULTAS && p.multas.isNotEmpty()
         val (titulo, cuerpo) = when (p.fase) {
             Fase.CARGANDO -> "Abriendo el sitio de $nombre…" to "Completando la patente en el formulario oficial."
             Fase.CAPTCHA -> "Tocá «No soy un robot» abajo" to "La patente ya está cargada. Si Google te pide elegir imágenes, completalas; cuando el captcha quede tildado, la consulta se envía sola."
             Fase.ENVIANDO -> "Consultando…" to "Esperando la respuesta de $nombre."
-            Fase.LIMPIO -> "Sin infracciones en $nombre" to p.texto.ifBlank { "El sitio informa que la patente no registra infracciones." }
-            Fase.MULTAS -> "Registra infracciones en $nombre" to p.texto
+            Fase.LIMPIO -> "Sin multas en $nombre" to "La patente no registra infracciones en $nombre."
+            Fase.MULTAS -> (if (conLista) (if (p.multas.size == 1) "Registra 1 multa en $nombre" else "Registra ${p.multas.size} multas en $nombre") else "Registra infracciones en $nombre") to p.texto
             Fase.RESULTADO -> "Respuesta de $nombre" to p.texto.ifBlank { "Revisá el detalle en la página de abajo." }
             Fase.ERROR -> "No se pudo completar la consulta" to p.mensaje
         }
         estadoTitulo.text = titulo
         estadoTitulo.setTextColor(if (p.fase == Fase.CAPTCHA || p.fase.terminal) colorDe(p.fase) else TX)
+
+        // Listado de multas: fecha, descripción, importe + totalizador.
+        lista.removeAllViews()
+        totalTxt.visibility = if (conLista) View.VISIBLE else View.GONE
+        lista.visibility = if (conLista) View.VISIBLE else View.GONE
+        if (conLista) {
+            totalTxt.text = Multas.resumen(p.multas)
+            totalTxt.setTextColor(ROJO)
+            for ((k, m) in p.multas.withIndex()) {
+                val fila = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(8), 0, dp(8))
+                }
+                if (k > 0) lista.agregar(View(this).apply { setBackgroundColor(BD) }, alto = 1)
+                fila.agregar(texto(m.fecha.ifEmpty { "—" }, 13f, MU, false, true), ancho = dp(84))
+                fila.agregar(texto(m.detalle, 14f, TX).apply { setTextIsSelectable(true) }, ancho = 0, peso = 1f, l = 6, r = 8)
+                fila.agregar(texto(m.importe?.let { Multas.plata(it) } ?: "s/d", 14f, if (m.importe == null) MU else ROJO, true).apply { gravity = Gravity.END }, ancho = WRAP)
+                lista.addView(fila, LinearLayout.LayoutParams(MATCH, WRAP))
+            }
+        }
+        // Total general entre jurisdicciones.
+        val conMultas = paneles.filter { it.fase == Fase.MULTAS && it.multas.isNotEmpty() }
+        val todas = conMultas.flatMap { it.multas }
+        totalGeneral.visibility = if (paneles.size > 1 && conMultas.isNotEmpty() && p.fase.terminal) View.VISIBLE else View.GONE
+        if (totalGeneral.visibility == View.VISIBLE) {
+            val pendientes = paneles.count { !it.fase.terminal }
+            totalGeneral.text = "Total general: " + Multas.resumen(todas) + if (pendientes > 0) " · falta consultar otra jurisdicción" else ""
+        }
+
+        val cuerpoVisible = !conLista || expandido
+        estadoCuerpo.visibility = if (cuerpoVisible && cuerpo.isNotBlank()) View.VISIBLE else View.GONE
         estadoCuerpo.text = cuerpo
-        val largo = p.fase.terminal && cuerpo.lines().size > 6
+        val largo = !conLista && p.fase.terminal && cuerpo.lines().size > 6
         estadoCuerpo.maxLines = if (largo && !expandido) 6 else Int.MAX_VALUE
         estadoCuerpo.ellipsize = if (largo && !expandido) android.text.TextUtils.TruncateAt.END else null
-        verMas.visibility = if (largo) View.VISIBLE else View.GONE
-        verMas.text = if (expandido) "Ver menos" else "Ver todo"
+        verMas.visibility = if (largo || conLista) View.VISIBLE else View.GONE
+        verMas.text = if (conLista) (if (expandido) "Ocultar texto original" else "Ver texto original") else if (expandido) "Ver menos" else "Ver todo"
         estadoCaja.background = fondo(SF, 14, if (p.fase.terminal || p.fase == Fase.CAPTCHA) colorDe(p.fase) else BD)
+
+        // Con resultado claro se oculta el WebView; el resto de los casos lo necesita a la vista.
+        val resuelto = p.fase == Fase.LIMPIO || p.fase == Fase.MULTAS
+        val webVisible = !resuelto || p.verWeb
+        webs.visibility = if (webVisible) View.VISIBLE else View.GONE
+        scrollEstado.layoutParams = (scrollEstado.layoutParams as LinearLayout.LayoutParams).apply {
+            if (resuelto) { height = 0; weight = 1f } else { height = WRAP; weight = 0f }
+        }
+        scrollEstado.requestLayout()
 
         acciones.removeAllViews()
         fun accion(t: String, icono: Int, f: () -> Unit) {
             acciones.addView(boton(t, false, icono, f).apply { minimumHeight = dp(38); setPadding(dp(12), dp(6), dp(12), dp(6)) },
                 LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dp(8) })
         }
+        if (resuelto) accion(if (p.verWeb) "Ocultar página" else "Ver página del sitio", R.drawable.ic_abrir) { p.verWeb = !p.verWeb; pintar() }
         if (p.fase != Fase.CARGANDO && p.fase != Fase.ENVIANDO) accion("Reintentar", R.drawable.ic_refresh) { reintentar(p) }
         accion("Abrir en el navegador", R.drawable.ic_abrir) { abrirFuera(p.sitio.url) }
     }
@@ -333,13 +397,16 @@ class ConsultaActivity : AppCompatActivity() {
         for (p in paneles) {
             sb.append("\n").append(p.sitio.nombre).append(": ")
             sb.append(when (p.fase) {
-                Fase.LIMPIO -> "sin infracciones"
+                Fase.LIMPIO -> "sin multas"
                 Fase.MULTAS -> "registra infracciones"
                 Fase.RESULTADO -> "ver detalle"
                 Fase.ERROR -> "no se pudo consultar"
                 else -> "consulta sin terminar"
             })
-            if (p.fase == Fase.MULTAS || p.fase == Fase.RESULTADO) sb.append("\n").append(p.texto.lines().take(40).joinToString("\n"))
+            if (p.fase == Fase.MULTAS && p.multas.isNotEmpty()) {
+                sb.append("\n").append(Multas.resumen(p.multas))
+                for (m in p.multas) sb.append("\n• ").append(m.fecha.ifEmpty { "s/f" }).append(" · ").append(m.detalle).append(" · ").append(m.importe?.let { Multas.plata(it) } ?: "s/d")
+            } else if (p.fase == Fase.MULTAS || p.fase == Fase.RESULTADO) sb.append("\n").append(p.texto.lines().take(40).joinToString("\n"))
             sb.append("\n")
         }
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, sb.toString().trim()), "Compartir"))
